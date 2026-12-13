@@ -225,6 +225,13 @@ class FixTests(FakeMpcTestCase):
         self.player.play()
         self.assertEqual(self.player.status().url, "http://two/stream")
 
+    def test_play_after_stop_resumes_station_not_first(self):
+        self.player.play_station(2)
+        self.player.stop()
+        fresh = Player(STATIONS, mpc=self.mpc)  # a new CLI call has no memory of the last station
+        fresh.play()
+        self.assertEqual(fresh.status().url, "http://three/stream")
+
     def test_title_starting_with_bracket_does_not_change_state(self):
         self.write_state(state="playing", file="http://two/stream", title="[Live] Song")
         self.assertEqual(self.player.status().state, "playing")

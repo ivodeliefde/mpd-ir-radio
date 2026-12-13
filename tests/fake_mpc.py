@@ -25,8 +25,12 @@ if command == "status":
         print(f"{st['title'] or 'NAME - TITLE'}\n[paused]  #1/1   0:01/0:00 (0%)")
     else:
         print("volume: n/a   repeat: off")
+elif command == "playlist":
+    print(st["file"])
 elif command == "current":
-    if "-f" in args:
+    if st["state"] == "stopped":
+        print("")
+    elif "-f" in args:
         fmt = args[args.index("-f") + 1]
         print(st["file"] + "\t" + st["title"] if "%title%" in fmt else st["file"])
     else:

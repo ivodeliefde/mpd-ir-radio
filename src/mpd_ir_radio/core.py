@@ -88,7 +88,7 @@ class Player:
         if state == "paused":
             self._run("play")
         elif state == "stopped":
-            if self._run("current", "-f", "%file%").strip():
+            if self._run("playlist", "-f", "%file%").strip():
                 self._run("play")
             else:
                 self._play_station(0 if self.last_index is None else self.last_index)
