@@ -159,6 +159,10 @@ def main(argv=None):
     try:
         station_list, _ = stations.load(args.stations)
         COMMANDS[args.command](args, Player(station_list, mpc=args.mpc))
+    except PermissionError as exc:
+        print(f"error: permission denied on {exc.filename}; run with sudo to change the station list",
+              file=sys.stderr)
+        return 1
     except (stations.StationError, MpcError, OSError, tomllib.TOMLDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

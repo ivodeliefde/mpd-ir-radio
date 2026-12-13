@@ -7,6 +7,7 @@ import stat
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 from mpd_ir_radio import cli, daemon, events, remote, stations
 from mpd_ir_radio.core import MpcError, Player, PlayerState
@@ -277,6 +278,45 @@ class RemoteDispatchTests(unittest.TestCase):
         stub = self.Stub(fail=True)
         self.assertTrue(remote.dispatch(stub, {0x6D: "next"}, 0x6D))
         self.assertEqual(stub.calls, ["next"])
+
+
+class LockAndCliTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+
+    def test_lock_file_is_openable_by_every_user(self):
+        from mpd_ir_radio.lock import exclusive
+        path = os.path.join(self.dir, "lock")
+        with exclusive(path):
+            pass
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o666)
+
+    def test_search_failure_is_one_line_error(self):
+        import urllib.error
+        path = os.path.join(self.dir, "stations.toml")
+        stations.save(path, STATIONS, stations.DEFAULT_TIMING)
+        err = io.StringIO()
+        with unittest.mock.patch.object(cli, "search", side_effect=urllib.error.URLError("offline")), \
+                contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            code = cli.main(["--stations", path, "search", "jazz"])
+        self.assertEqual(code, 1)
+        self.assertIn("search failed", err.getvalue())
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root ignores file permissions")
+    def test_permission_error_asks_for_sudo(self):
+        locked_dir = os.path.join(self.dir, "ro")
+        os.makedirs(locked_dir)
+        path = os.path.join(locked_dir, "stations.toml")
+        stations.save(path, STATIONS, stations.DEFAULT_TIMING)
+        os.chmod(locked_dir, 0o555)
+        try:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                code = cli.main(["--stations", path, "add", "New", "http://n/x"])
+        finally:
+            os.chmod(locked_dir, 0o755)
+        self.assertEqual(code, 1)
+        self.assertIn("run with sudo", err.getvalue())
 
 
 if __name__ == "__main__":
