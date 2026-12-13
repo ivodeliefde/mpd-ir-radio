@@ -8,8 +8,8 @@ import sys
 import tempfile
 import unittest
 
-from mpd_ir_radio import cli, events, remote, stations
-from mpd_ir_radio.core import Player, PlayerState
+from mpd_ir_radio import cli, daemon, events, remote, stations
+from mpd_ir_radio.core import MpcError, Player, PlayerState
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FAKE_MPC = os.path.join(HERE, "fake_mpc.py")
@@ -208,6 +208,75 @@ class CliTests(FakeMpcTestCase):
     def test_errors_return_nonzero_without_traceback(self):
         code, _ = self.run_cli("remove", "nope")
         self.assertEqual(code, 1)
+
+
+class FixTests(FakeMpcTestCase):
+    def test_empty_station_list_raises_clear_error(self):
+        empty = Player([], mpc=self.mpc)
+        with self.assertRaises(MpcError):
+            empty.next()
+        with self.assertRaises(MpcError):
+            empty.play_station(0)
+
+    def test_play_after_stop_resumes_same_station(self):
+        self.player.play_station(1)
+        self.player.stop()
+        self.player.play()
+        self.assertEqual(self.player.status().url, "http://two/stream")
+
+    def test_title_starting_with_bracket_does_not_change_state(self):
+        self.write_state(state="playing", file="http://two/stream", title="[Live] Song")
+        self.assertEqual(self.player.status().state, "playing")
+
+    def test_idle_step_stops_after_timeout(self):
+        self.write_state(state="paused", file="http://two/stream", title="")
+        paused_since = daemon.idle_step(self.player, None, 60, 0)
+        self.assertEqual(paused_since, 0)
+        self.assertIsNone(daemon.idle_step(self.player, paused_since, 60, 61))
+        self.assertEqual(self.player.status().state, "stopped")
+
+    def test_bad_config_reload_keeps_previous_settings(self):
+        path = os.path.join(self.dir, "broken.toml")
+        with open(path, "w") as f:
+            f.write("stations = [\n")
+        self.player.stations = STATIONS
+        timing = daemon._reload(self.player, path, {"idle_timeout_min": 5, "idle_level": 0.2})
+        self.assertEqual(timing, {"idle_timeout_min": 5, "idle_level": 0.2})
+        self.assertEqual(self.player.stations, STATIONS)
+
+    def test_load_rejects_bad_colour_on_read(self):
+        path = os.path.join(self.dir, "bad.toml")
+        with open(path, "w") as f:
+            f.write('[[stations]]\nname = "X"\nurl = "http://x"\ncolor = "red"\n')
+        with self.assertRaises(stations.StationError):
+            stations.load(path)
+
+
+class RemoteDispatchTests(unittest.TestCase):
+    class Stub:
+        def __init__(self, fail=False):
+            self.calls = []
+            self.fail = fail
+
+        def next(self):
+            self.calls.append("next")
+            if self.fail:
+                raise RuntimeError("boom")
+
+    def test_mapped_button_calls_command(self):
+        stub = self.Stub()
+        self.assertTrue(remote.dispatch(stub, {0x6D: "next"}, 0x6D))
+        self.assertEqual(stub.calls, ["next"])
+
+    def test_unmapped_button_is_ignored(self):
+        stub = self.Stub()
+        self.assertFalse(remote.dispatch(stub, {0x6D: "next"}, 0x70))
+        self.assertEqual(stub.calls, [])
+
+    def test_command_error_is_logged_not_raised(self):
+        stub = self.Stub(fail=True)
+        self.assertTrue(remote.dispatch(stub, {0x6D: "next"}, 0x6D))
+        self.assertEqual(stub.calls, ["next"])
 
 
 if __name__ == "__main__":

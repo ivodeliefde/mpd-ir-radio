@@ -14,8 +14,6 @@ import sys
 import time
 import tomllib
 
-from .core import MpcError
-
 COMMANDS = {"next", "prev", "pause", "play", "toggle", "stop"}
 DEBOUNCE = 0.3
 
@@ -51,11 +49,27 @@ def _find_device(evdev, path, name):
     return None
 
 
+def dispatch(player, mapping, scancode):
+    """Run the command mapped to a key code. Errors are logged, never raised."""
+    command = mapping.get(scancode)
+    if command is None:
+        return False
+    try:
+        getattr(player, command)()
+    except Exception as exc:  # one bad press must not stop the listener
+        print(f"remote: {command} failed: {exc!r}", file=sys.stderr, flush=True)
+    return True
+
+
 def run(player, path):
     """Listen forever, dispatching mapped buttons to the player."""
     import evdev
 
-    device_path, device_name, mapping = load(path)
+    try:
+        device_path, device_name, mapping = load(path)
+    except (OSError, ValueError, tomllib.TOMLDecodeError) as exc:
+        print(f"remote: config not usable: {exc}", file=sys.stderr, flush=True)
+        return
     last_press = 0.0
     while True:
         device = _find_device(evdev, device_path, device_name)
@@ -68,14 +82,10 @@ def run(player, path):
             for event in device.read_loop():
                 if event.type != evdev.ecodes.EV_MSC or event.code != evdev.ecodes.MSC_SCAN:
                     continue
-                command = mapping.get(event.value)
-                if command is None or time.time() - last_press < DEBOUNCE:
+                if event.value not in mapping or time.time() - last_press < DEBOUNCE:
                     continue
                 last_press = time.time()
-                try:
-                    getattr(player, command)()
-                except MpcError as exc:
-                    print(f"remote: {command} failed: {exc}", file=sys.stderr, flush=True)
+                dispatch(player, mapping, event.value)
         except OSError as exc:
             print(f"remote: device error: {exc}, reopening", file=sys.stderr, flush=True)
         finally:

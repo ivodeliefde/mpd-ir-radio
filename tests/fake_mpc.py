@@ -20,14 +20,15 @@ def save():
 command = args[0] if args else ""
 if command == "status":
     if st["state"] == "playing":
-        print("NAME - TITLE\n[playing] #1/1   0:01/0:00 (0%)")
+        print(f"{st['title'] or 'NAME - TITLE'}\n[playing] #1/1   0:01/0:00 (0%)")
     elif st["state"] == "paused":
-        print("NAME - TITLE\n[paused]  #1/1   0:01/0:00 (0%)")
+        print(f"{st['title'] or 'NAME - TITLE'}\n[paused]  #1/1   0:01/0:00 (0%)")
     else:
         print("volume: n/a   repeat: off")
 elif command == "current":
     if "-f" in args:
-        print(st["file"])
+        fmt = args[args.index("-f") + 1]
+        print(st["file"] + "\t" + st["title"] if "%title%" in fmt else st["file"])
     else:
         print(st["title"] or st["file"])
 elif command == "add":
@@ -42,7 +43,6 @@ elif command == "pause":
         st["state"] = "paused"
 elif command == "stop":
     st["state"] = "stopped"
-    st["file"] = ""
 else:
     print(f"fake_mpc: unsupported command {command}", file=sys.stderr)
     sys.exit(2)

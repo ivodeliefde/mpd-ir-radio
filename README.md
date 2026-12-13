@@ -41,7 +41,7 @@ mpd-ir-radio next                # next station; resumes if paused
 mpd-ir-radio prev
 mpd-ir-radio toggle              # pause or resume
 mpd-ir-radio pause
-mpd-ir-radio stop                # stops and clears the queue
+mpd-ir-radio stop                # stops; the station stays queued, so play resumes it
 mpd-ir-radio status
 ```
 
@@ -108,7 +108,7 @@ After=mpd.service
 Wants=mpd.service
 
 [Service]
-ExecStart=/usr/bin/env mpd-ir-radio daemon
+ExecStart=/usr/bin/env mpd-ir-radio --stations /etc/ir-mpd.toml --remote /etc/mpd-ir-radio/remote.toml daemon
 Restart=always
 Environment=PYTHONUNBUFFERED=1
 

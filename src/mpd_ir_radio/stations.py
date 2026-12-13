@@ -5,8 +5,8 @@ import os
 import re
 import shutil
 import tempfile
-import time
 import tomllib
+from datetime import datetime
 
 COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 KEEP_BACKUPS = 10
@@ -25,7 +25,9 @@ def load(path):
     except FileNotFoundError:
         return [], dict(DEFAULT_TIMING)
     timing = {**DEFAULT_TIMING, **cfg.get("timing", {})}
-    return cfg.get("stations", []), timing
+    stations_list = cfg.get("stations", [])
+    validate(stations_list)
+    return stations_list, timing
 
 
 def validate(stations):
@@ -59,8 +61,12 @@ def render(stations, timing):
     return "\n".join(lines) + "\n"
 
 
+def index_of_url(stations, url):
+    return next((i for i, s in enumerate(stations) if s["url"] == url), None)
+
+
 def backup(path):
-    dest = f"{path}.bak-{time.strftime('%Y%m%d-%H%M%S')}"
+    dest = f"{path}.bak-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}"
     shutil.copy2(path, dest)
     for old in sorted(glob.glob(f"{path}.bak-*"))[:-KEEP_BACKUPS]:
         os.remove(old)

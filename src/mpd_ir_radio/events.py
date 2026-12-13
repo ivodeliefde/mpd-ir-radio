@@ -19,6 +19,7 @@ import threading
 import time
 
 from .core import MpcError
+from .stations import index_of_url
 
 SCHEMA_VERSION = 1
 
@@ -28,7 +29,7 @@ def diff_events(prev, cur, stations):
     events = []
     url_changed = prev is None or prev.url != cur.url
     if url_changed and cur.url is not None:
-        index = next((i for i, s in enumerate(stations) if s["url"] == cur.url), None)
+        index = index_of_url(stations, cur.url)
         if index is None:
             events.append({"event": "cast", "url": cur.url, "title": cur.title})
         else:

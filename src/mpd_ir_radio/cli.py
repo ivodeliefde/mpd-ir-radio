@@ -2,16 +2,14 @@
 import argparse
 import os
 import sys
+import tomllib
 
 from . import daemon, events, stations
 from .core import MpcError, Player
+from .lock import exclusive
 from .search import search
 
 DEFAULT_DIR = os.path.join(os.path.expanduser("~"), ".config", "mpd-ir-radio")
-
-
-class CliError(Exception):
-    pass
 
 
 def _parser():
@@ -48,7 +46,7 @@ def _parser():
                        ("prev", "previous station"),
                        ("toggle", "pause or resume"),
                        ("pause", "pause"),
-                       ("stop", "stop and clear the queue"),
+                       ("stop", "stop playback (the station stays queued)"),
                        ("status", "show what is playing")]:
         sub.add_parser(name, help=text)
 
@@ -57,14 +55,11 @@ def _parser():
     return parser
 
 
-def _resolve(stations_list, target):
-    return stations.find(stations_list, target)
-
-
 def _change(args, mutate):
-    station_list, timing = stations.load(args.stations)
-    message = mutate(station_list)
-    stations.save(args.stations, station_list, timing)
+    with exclusive():
+        station_list, timing = stations.load(args.stations)
+        message = mutate(station_list)
+        stations.save(args.stations, station_list, timing)
     print(message)
 
 
@@ -73,7 +68,7 @@ def cmd_add(args, _player):
         entry = {"name": args.name.strip(), "url": args.url, "color": args.color or "#FFFFFF"}
         position = len(station_list) if args.at is None else args.at - 1
         if not 0 <= position <= len(station_list):
-            raise CliError(f"--at must be between 1 and {len(station_list) + 1}")
+            raise stations.StationError(f"--at must be between 1 and {len(station_list) + 1}")
         station_list.insert(position, entry)
         return f"added {entry['name']} at position {position + 1}"
     _change(args, mutate)
@@ -81,7 +76,7 @@ def cmd_add(args, _player):
 
 def cmd_remove(args, _player):
     def mutate(station_list):
-        removed = station_list.pop(_resolve(station_list, args.target))
+        removed = station_list.pop(stations.find(station_list, args.target))
         return f"removed {removed['name']}"
     _change(args, mutate)
 
@@ -89,7 +84,7 @@ def cmd_remove(args, _player):
 def cmd_move(args, _player):
     def mutate(station_list):
         if not (1 <= args.from_pos <= len(station_list) and 1 <= args.to_pos <= len(station_list)):
-            raise CliError(f"positions must be between 1 and {len(station_list)}")
+            raise stations.StationError(f"positions must be between 1 and {len(station_list)}")
         item = station_list.pop(args.from_pos - 1)
         station_list.insert(args.to_pos - 1, item)
         return f"moved {item['name']} from {args.from_pos} to {args.to_pos}"
@@ -103,7 +98,10 @@ def cmd_list(args, _player):
 
 
 def cmd_search(args, _player):
-    results = search(args.text)
+    try:
+        results = search(args.text)
+    except (OSError, ValueError) as exc:
+        raise stations.StationError(f"search failed: {exc}") from exc
     if not results:
         print("no results")
     for r in results:
@@ -114,7 +112,7 @@ def cmd_play(args, player):
     if args.target is None:
         player.play()
     else:
-        player.play_station(_resolve(player.stations, args.target))
+        player.play_station(stations.find(player.stations, args.target))
 
 
 def cmd_status(args, player):
@@ -158,14 +156,10 @@ COMMANDS = {
 
 def main(argv=None):
     args = _parser().parse_args(argv)
-    station_list, _ = stations.load(args.stations)
-    player = Player(station_list, mpc=args.mpc)
     try:
-        COMMANDS[args.command](args, player)
-    except (CliError, stations.StationError, MpcError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
-    except PermissionError as exc:
+        station_list, _ = stations.load(args.stations)
+        COMMANDS[args.command](args, Player(station_list, mpc=args.mpc))
+    except (stations.StationError, MpcError, OSError, tomllib.TOMLDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

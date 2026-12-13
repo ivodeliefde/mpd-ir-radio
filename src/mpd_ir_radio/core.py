@@ -1,6 +1,10 @@
 """Playback control for MPD, driven through the mpc command."""
+import functools
 import subprocess
 from dataclasses import dataclass
+
+from .lock import exclusive
+from .stations import index_of_url
 
 
 class MpcError(RuntimeError):
@@ -14,10 +18,19 @@ class PlayerState:
     title: str | None
 
 
+def locked(method):
+    """Run a public command under the shared lock. Internal helpers must not use it."""
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with exclusive():
+            return method(self, *args, **kwargs)
+    return wrapper
+
+
 class Player:
     """Plays stations from a list of dicts with a "url" key.
 
-    The last station played is remembered, so next/prev continue from it.
+    stop() keeps the queue, so play() resumes the same station.
     """
 
     def __init__(self, stations, mpc="mpc", timeout=10):
@@ -37,47 +50,60 @@ class Player:
         return result.stdout
 
     def status(self):
-        text = self._run("status")
-        if "[playing]" in text:
-            state = "playing"
-        elif "[paused]" in text:
-            state = "paused"
-        else:
+        state = "stopped"
+        for line in self._run("status").splitlines():
+            if line.startswith("[playing]"):
+                state = "playing"
+                break
+            if line.startswith("[paused]"):
+                state = "paused"
+                break
+        if state == "stopped":
             return PlayerState("stopped", None, None)
-        url = self._run("current", "-f", "%file%").strip() or None
-        title = self._run("current").strip() or None
-        return PlayerState(state, url, title)
+        url, _, title = self._run("current", "-f", "%file%\t%title%").rstrip("\n").partition("\t")
+        return PlayerState(state, url or None, title or None)
 
     def station_index(self, url):
-        for i, station in enumerate(self.stations):
-            if station["url"] == url:
-                return i
-        return None
+        return index_of_url(self.stations, url)
 
+    @locked
     def play_station(self, index):
+        self._play_station(index)
+
+    def _play_station(self, index):
+        if not self.stations:
+            raise MpcError("no stations in the list")
         self._run("stop")
         self._run("clear")
         self._run("add", self.stations[index]["url"])
         self._run("play")
         self.last_index = index
 
+    @locked
     def play(self):
-        """Resume a paused queue, or start the last station (or the first)."""
+        self._play()
+
+    def _play(self):
         state = self.status().state
         if state == "paused":
             self._run("play")
         elif state == "stopped":
-            index = 0 if self.last_index is None else self.last_index
-            self.play_station(index)
+            if self._run("current", "-f", "%file%").strip():
+                self._run("play")
+            else:
+                self._play_station(0 if self.last_index is None else self.last_index)
 
+    @locked
     def next(self):
-        """Resume when paused, otherwise move to the next station."""
         self._step(+1)
 
+    @locked
     def prev(self):
         self._step(-1)
 
     def _step(self, direction):
+        if not self.stations:
+            raise MpcError("no stations in the list")
         current = self.status()
         if current.state == "paused":
             self._run("play")
@@ -89,12 +115,14 @@ class Player:
             index = 0 if direction > 0 else len(self.stations) - 1
         else:
             index = (base + direction) % len(self.stations)
-        self.play_station(index)
+        self._play_station(index)
 
+    @locked
     def pause(self):
         if self.status().state == "playing":
             self._run("pause")
 
+    @locked
     def toggle(self):
         state = self.status().state
         if state == "playing":
@@ -102,8 +130,8 @@ class Player:
         elif state == "paused":
             self._run("play")
         else:
-            self.play()
+            self._play()
 
+    @locked
     def stop(self):
         self._run("stop")
-        self._run("clear")
