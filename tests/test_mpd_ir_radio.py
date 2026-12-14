@@ -9,7 +9,9 @@ import tempfile
 import unittest
 import unittest.mock
 
-from mpd_ir_radio import cli, daemon, events, remote, stations
+from datetime import datetime
+
+from mpd_ir_radio import cli, daemon, events, health, remote, schedule, stations
 from mpd_ir_radio.core import MpcError, Player, PlayerState
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -324,6 +326,178 @@ class LockAndCliTests(unittest.TestCase):
             os.chmod(locked_dir, 0o755)
         self.assertEqual(code, 1)
         self.assertIn("run with sudo", err.getvalue())
+
+
+class CronTests(unittest.TestCase):
+    def test_daily_shorthand(self):
+        cron = schedule.Cron("07:30")
+        self.assertTrue(cron.matches(datetime(2026, 12, 14, 7, 30)))
+        self.assertFalse(cron.matches(datetime(2026, 12, 14, 7, 31)))
+
+    def test_weekday_names_ranges_steps_and_lists(self):
+        cron = schedule.Cron("*/15 6-8 * * mon-fri")
+        self.assertTrue(cron.matches(datetime(2026, 12, 14, 6, 45)))    # Monday
+        self.assertFalse(cron.matches(datetime(2026, 12, 14, 6, 50)))
+        self.assertFalse(cron.matches(datetime(2026, 12, 19, 7, 0)))    # Saturday
+        self.assertTrue(schedule.Cron("0 9 * * sat,sun").matches(datetime(2026, 12, 20, 9, 0)))
+        self.assertTrue(schedule.Cron("0 9 * * fri-sun").matches(datetime(2026, 12, 20, 9, 0)))
+        self.assertTrue(schedule.Cron("0 9 * * 7").matches(datetime(2026, 12, 20, 9, 0)))
+
+    def test_day_and_weekday_both_set_means_either(self):
+        cron = schedule.Cron("0 12 1 * mon")
+        self.assertTrue(cron.matches(datetime(2026, 12, 1, 12, 0)))     # 1st, a Tuesday
+        self.assertTrue(cron.matches(datetime(2026, 12, 14, 12, 0)))    # a Monday
+        self.assertFalse(cron.matches(datetime(2026, 12, 15, 12, 0)))
+
+    def test_bad_expressions_are_rejected(self):
+        for expr in ["61 7 * * *", "25:00", "* * *", "0 7 * * xyz", "0 7 * * */0", "0 9-7 * * *", ""]:
+            with self.subTest(expr=expr), self.assertRaises(schedule.ScheduleError):
+                schedule.Cron(expr)
+
+    def test_next_after(self):
+        cron = schedule.Cron("0 7 * * mon-fri")
+        self.assertEqual(cron.next_after(datetime(2026, 12, 18, 7, 0)), datetime(2026, 12, 21, 7, 0))
+        self.assertIsNone(schedule.Cron("0 7 31 2 *").next_after(datetime(2026, 12, 14)))
+
+
+class ScheduleRunTests(FakeMpcTestCase):
+    def setUp(self):
+        super().setUp()
+        self.log = []
+
+    def step(self, entries, moment, last=None):
+        return schedule.schedule_step(self.player, entries, moment, last, self.log.append)
+
+    def test_fires_once_per_minute(self):
+        entries = [{"id": 1, "cron": "07:00", "action": "play", "station": "Two"}]
+        last = self.step(entries, datetime(2026, 12, 14, 7, 0, 1))
+        self.assertEqual(self.player.status().url, "http://two/stream")
+        self.player.stop()
+        self.step(entries, datetime(2026, 12, 14, 7, 0, 30), last)
+        self.assertEqual(self.player.status().state, "stopped")
+
+    def test_station_already_playing_is_left_alone(self):
+        self.player.play_station(1)
+        with unittest.mock.patch.object(self.player, "play_station") as play_station:
+            self.step([{"id": 1, "cron": "07:00", "action": "play", "station": "two"}],
+                      datetime(2026, 12, 14, 7, 0))
+        play_station.assert_not_called()
+
+    def test_removed_station_falls_back_to_resume(self):
+        self.player.play_station(2)
+        self.player.stop()
+        self.step([{"id": 1, "cron": "07:00", "action": "play", "station": "Gone"}],
+                  datetime(2026, 12, 14, 7, 0))
+        self.assertEqual(self.player.status().url, "http://three/stream")
+        self.assertTrue(any("not in the list" in line for line in self.log))
+
+    def test_stop_action(self):
+        self.player.play_station(0)
+        self.step([{"id": 3, "cron": "0 23 * * *", "action": "stop"}], datetime(2026, 12, 14, 23, 0))
+        self.assertEqual(self.player.status().state, "stopped")
+
+    def test_sleep_timer_stops_when_due_and_clears(self):
+        path = os.path.join(self.dir, "sleep-until")
+        schedule.set_sleep(path, datetime(2026, 12, 14, 23, 30))
+        self.player.play_station(0)
+        schedule.sleep_step(self.player, path, datetime(2026, 12, 14, 23, 29), self.log.append)
+        self.assertEqual(self.player.status().state, "playing")
+        schedule.sleep_step(self.player, path, datetime(2026, 12, 14, 23, 31), self.log.append)
+        self.assertEqual(self.player.status().state, "stopped")
+        self.assertFalse(os.path.exists(path))
+
+    def test_schedule_file_reloads_on_change_and_keeps_old_on_error(self):
+        path = os.path.join(self.dir, "schedule.toml")
+        sched = schedule.ScheduleFile(path, self.log.append)
+        schedule.save(path, [{"id": 1, "cron": "07:00", "action": "play"}])
+        sched.refresh()
+        self.assertEqual(len(sched.entries), 1)
+        with open(path, "w") as f:
+            f.write('[[schedules]]\nid = 1\ncron = "99:00"\naction = "play"\n')
+        os.utime(path, ns=(1, 1))
+        sched.refresh()
+        self.assertEqual(sched.entries[0]["cron"], "07:00")
+
+
+class ScheduleCliTests(CliTests):
+    def run_cli(self, *argv):
+        return super().run_cli("--schedule", os.path.join(self.dir, "schedule.toml"), *argv)
+
+    def test_add_replace_list_remove(self):
+        self.assertEqual(self.run_cli("schedule", "add", "1", "07:00", "play", "2")[0], 0)
+        self.run_cli("schedule", "add", "1", "0 7 * * mon-fri", "play", "two")
+        self.run_cli("schedule", "add", "3", "23:00", "stop")
+        entries = schedule.load(os.path.join(self.dir, "schedule.toml"))
+        self.assertEqual(entries[0], {"id": 1, "cron": "0 7 * * mon-fri", "action": "play", "station": "Two"})
+        self.assertIn("next:", self.run_cli("schedule", "list")[1])
+        self.run_cli("schedule", "remove", "1")
+        self.assertEqual([e["id"] for e in schedule.load(os.path.join(self.dir, "schedule.toml"))], [3])
+
+    def test_bad_schedules_are_refused(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.run_cli("schedule", "add", "1", "07:00", "play", "Nope")[0], 1)
+            self.assertEqual(self.run_cli("schedule", "add", "1", "07:00", "stop", "One")[0], 1)
+            self.assertEqual(self.run_cli("schedule", "remove", "7")[0], 1)
+
+    def test_sleep_durations(self):
+        self.assertEqual(schedule.parse_duration("30"), 30)
+        self.assertEqual(schedule.parse_duration("90m"), 90)
+        self.assertEqual(schedule.parse_duration("2h"), 120)
+        self.assertEqual(schedule.parse_duration("1h30"), 90)
+        for bad in ["0", "abc", "", "25h"]:
+            with self.subTest(bad=bad), self.assertRaises(schedule.ScheduleError):
+                schedule.parse_duration(bad)
+        self.run_cli("sleep", "45")
+        self.assertIn("in 45 min", self.run_cli("sleep")[1])
+        self.run_cli("sleep", "off")
+        self.assertIn("no sleep timer", self.run_cli("sleep")[1])
+
+
+class HealthTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import http.server
+        import threading
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/missing":
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html" if self.path == "/page" else "audio/mpeg")
+                self.end_headers()
+                self.wfile.write(b"\xff\xfb" * 100)
+
+            def log_message(self, *args):
+                pass
+
+        cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        cls.base = f"http://127.0.0.1:{cls.server.server_address[1]}"
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+
+    def test_probe_results(self):
+        self.assertEqual(health.probe(self.base + "/stream")[0], "ok")
+        self.assertEqual(health.probe(self.base + "/page")[0], "warn")
+        self.assertEqual(health.probe(self.base + "/missing"), ("fail", "HTTP 404"))
+        self.assertEqual(health.probe("http://127.0.0.1:1/x", timeout=2)[0], "fail")
+
+    def test_check_command_exit_code(self):
+        path = os.path.join(tempfile.mkdtemp(), "stations.toml")
+        good = [{"name": "Good", "url": self.base + "/stream", "color": "#111111"}]
+        stations.save(path, good, stations.DEFAULT_TIMING)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(["--stations", path, "check"]), 0)
+        stations.save(path, good + [{"name": "Bad", "url": self.base + "/missing", "color": "#111111"}],
+                      stations.DEFAULT_TIMING)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(["--stations", path, "check"]), 1)
+        self.assertIn("fail  Bad", out.getvalue())
 
 
 if __name__ == "__main__":

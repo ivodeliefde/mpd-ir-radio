@@ -27,9 +27,12 @@ mpd-ir-radio add "Other" https://example.org/live --at 1     # insert at positio
 mpd-ir-radio move 3 1                                        # reorder
 mpd-ir-radio remove "Other"                                  # by name or number
 mpd-ir-radio search "jazz"                                   # find stream URLs (Radio Browser)
+mpd-ir-radio check                                           # which station URLs still stream
 ```
 
 Every change is validated, backed up (the last 10 backups are kept), and written atomically. See `examples/stations.toml`.
+
+`check` connects to every station for up to 5 seconds and prints `ok`, `warn` (the server answers with a web page instead of a stream) or `fail` with the reason. It exits with 1 if any station failed. It doesn't decode audio, so a server that sends data that isn't audio still counts as `ok`.
 
 `search` uses the [Radio Browser](https://www.radio-browser.info/) community database. Its results are not checked for licensing, so use streams you are allowed to listen to.
 
@@ -46,6 +49,32 @@ mpd-ir-radio status
 ```
 
 Anything that plays through MPD (for example a cast from another app) still works with these commands. It just isn't a station from the list.
+
+## Schedules and sleep timer
+
+The daemon runs schedules, so it must be running. Each schedule has its own number and does one thing: `play` (resume, or switch to a station) or `stop`.
+
+```sh
+mpd-ir-radio schedule add 1 "30 6 * * mon-fri" play "Example FM"   # weekday alarm
+mpd-ir-radio schedule add 2 17:00 play                             # every day, resume
+mpd-ir-radio schedule add 3 "0 23 * * *" stop
+mpd-ir-radio schedule list                                         # with the next run time
+mpd-ir-radio schedule remove 2
+```
+
+The time is `HH:MM` for every day, or the five cron fields `MIN HOUR DAY MONTH WEEKDAY` in local time. Fields take `*`, numbers, ranges (`1-5`), lists (`1,3`), steps (`*/15`) and names (`mon-fri`, `sat,sun`, `jan`). As in cron, if both DAY and WEEKDAY are set, either one matching is enough. Adding a schedule with an existing number replaces it.
+
+A `play` with a station that is already playing does nothing, so there's no interruption. If the station has been removed from the list since, the schedule resumes playback instead. The daemon picks up changes to the schedule file by itself. A schedule that falls in a time when the daemon isn't running is skipped, not caught up later.
+
+```sh
+mpd-ir-radio sleep 30      # stop in 30 minutes; also 90m, 2h, 1h30
+mpd-ir-radio sleep         # show when it stops
+mpd-ir-radio sleep off
+```
+
+Schedules live in `~/.config/mpd-ir-radio/schedule.toml` (override with `--schedule`); the sleep timer is the file `sleep-until` in the same folder. See `examples/schedule.toml`.
+
+On a machine without a real-time clock, such as a Raspberry Pi, the time is only right once it has synced over the network. A schedule that is due before then can be missed.
 
 ## Event stream
 
@@ -73,13 +102,13 @@ Prints one JSON object per line. A snapshot comes first, then changes as they ha
 
 `v` is the schema version. It only changes when a field is removed or changes meaning; new events and new fields can be added. Consumers should ignore events they don't know.
 
-## Daemon: idle timer and IR remote
+## Daemon: idle timer, schedules and IR remote
 
 ```sh
 mpd-ir-radio daemon
 ```
 
-A CLI call can't wait 30 minutes, so the idle timer lives in the daemon. If playback stays paused for `idle_timeout_min` (default 30), the daemon stops it. The daemon also runs the IR remote, if `remote.toml` exists. Send SIGHUP to reload the station list without a restart.
+A CLI call can't wait 30 minutes, so the idle timer lives in the daemon. If playback stays paused for `idle_timeout_min` (default 30), the daemon stops it. The daemon also runs the schedules and the sleep timer, and the IR remote if `remote.toml` exists. Send SIGHUP to reload the station list without a restart.
 
 The daemon is the only process that reads the IR input device. Other programs should read the `watch` stream, not the device.
 
@@ -108,7 +137,7 @@ After=mpd.service
 Wants=mpd.service
 
 [Service]
-ExecStart=/usr/bin/env mpd-ir-radio --stations /etc/ir-mpd.toml --remote /etc/mpd-ir-radio/remote.toml daemon
+ExecStart=/usr/bin/env mpd-ir-radio --stations /etc/ir-mpd.toml --remote /etc/mpd-ir-radio/remote.toml --schedule /etc/mpd-ir-radio/schedule.toml daemon
 Restart=always
 Environment=PYTHONUNBUFFERED=1
 

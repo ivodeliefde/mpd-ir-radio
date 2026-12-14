@@ -1,8 +1,9 @@
-"""Long-running process: idle-stop timer, optional IR remote, and reload on SIGHUP.
+"""Long-running process: idle-stop timer, schedules, sleep timer, optional IR remote.
 
 The idle timer lives here, not in the CLI, because a CLI call can't wait
 30 minutes. Run `mpd-ir-radio daemon` under systemd or in a terminal.
-Only this process reads the IR input device.
+Only this process reads the IR input device. SIGHUP reloads the station
+list; the schedule file is reloaded by itself when it changes.
 """
 import os
 import signal
@@ -11,7 +12,9 @@ import threading
 import time
 import tomllib
 
-from . import remote, stations
+from datetime import datetime
+
+from . import remote, schedule, stations
 from .core import MpcError
 
 CHECK_INTERVAL = 30
@@ -34,7 +37,7 @@ def idle_step(player, paused_since, timeout_s, now):
     return paused_since
 
 
-def run(player, stations_path, remote_path=None):
+def run(player, stations_path, remote_path=None, schedule_path=None):
     reload_requested = threading.Event()
     signal.signal(signal.SIGHUP, lambda signum, frame: reload_requested.set())
 
@@ -45,6 +48,9 @@ def run(player, stations_path, remote_path=None):
         _log("no remote config: IR buttons disabled, idle timer only")
 
     timing = _reload(player, stations_path, dict(stations.DEFAULT_TIMING))
+    schedules = schedule.ScheduleFile(schedule_path, _log) if schedule_path else None
+    sleep_file = schedule.sleep_path(schedule_path) if schedule_path else None
+    last_minute = None
     paused_since = None
     last_check = 0.0
     while True:
@@ -52,6 +58,12 @@ def run(player, stations_path, remote_path=None):
         if reload_requested.is_set():
             reload_requested.clear()
             timing = _reload(player, stations_path, timing)
+        if schedules is not None:
+            now = datetime.now()
+            if now.replace(second=0, microsecond=0) != last_minute:
+                schedules.refresh()
+                last_minute = schedule.schedule_step(player, schedules.entries, now, last_minute, _log)
+                schedule.sleep_step(player, sleep_file, now, _log)
         if time.time() - last_check < CHECK_INTERVAL:
             continue
         last_check = time.time()

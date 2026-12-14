@@ -78,10 +78,16 @@ def save(path, stations, timing):
     validate(stations)
     text = render(stations, timing)
     tomllib.loads(text)
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    if os.path.exists(path):
+    write_atomic(path, text)
+
+
+def write_atomic(path, text, keep_backup=True):
+    """Write text to path through a temp file and rename, so readers never see half a file."""
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    if keep_backup and os.path.exists(path):
         backup(path)
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".stations-", suffix=".toml")
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=f".{os.path.basename(path)}-")
     with os.fdopen(fd, "w") as f:
         f.write(text)
     os.chmod(tmp, 0o644)

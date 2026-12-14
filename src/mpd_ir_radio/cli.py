@@ -1,10 +1,12 @@
 """The mpd-ir-radio command: manage the station list and control playback."""
 import argparse
+import math
 import os
 import sys
 import tomllib
+from datetime import datetime, timedelta
 
-from . import daemon, events, stations
+from . import daemon, events, health, schedule, stations
 from .core import MpcError, Player
 from .lock import exclusive
 from .search import search
@@ -18,6 +20,8 @@ def _parser():
                         help="station list file (default: %(default)s)")
     parser.add_argument("--remote", default=os.path.join(DEFAULT_DIR, "remote.toml"),
                         help="optional IR remote file (default: %(default)s)")
+    parser.add_argument("--schedule", default=os.path.join(DEFAULT_DIR, "schedule.toml"),
+                        help="schedule file; the sleep timer is kept next to it (default: %(default)s)")
     parser.add_argument("--mpc", default="mpc", help="path to the mpc command")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -50,6 +54,23 @@ def _parser():
                        ("status", "show what is playing")]:
         sub.add_parser(name, help=text)
 
+    p = sub.add_parser("schedule", help="timed play and stop in cron syntax (run by the daemon)")
+    ss = p.add_subparsers(dest="schedule_command", required=True)
+    ss.add_parser("list", help="list schedules and when they next run")
+    a = ss.add_parser("add", help="add a schedule, or replace the one with the same id",
+                      epilog='examples: add 1 07:00 play   add 2 "30 6 * * mon-fri" play "Sky Radio"   '
+                             'add 3 "0 23 * * *" stop')
+    a.add_argument("id", type=int)
+    a.add_argument("when", help='HH:MM (daily) or cron "MIN HOUR DAY MONTH WEEKDAY", local time')
+    a.add_argument("action", choices=schedule.ACTIONS)
+    a.add_argument("station", nargs="?", help="station number or name (play only)")
+    r = ss.add_parser("remove", help="remove a schedule by id")
+    r.add_argument("id", type=int)
+
+    p = sub.add_parser("sleep", help="stop playback after a while (run by the daemon)")
+    p.add_argument("duration", nargs="?", help="30, 90m, 2h or 1h30; 'off' cancels; none shows the timer")
+
+    sub.add_parser("check", help="test that every station URL still streams")
     sub.add_parser("watch", help="print playback events as JSON lines")
     sub.add_parser("daemon", help="idle-stop timer and optional IR remote")
     return parser
@@ -122,12 +143,73 @@ def cmd_status(args, player):
     print(f"{state.state}: {label}" + (f" | {state.title}" if state.title else ""))
 
 
+def cmd_schedule(args, player):
+    if args.schedule_command == "list":
+        entries = schedule.load(args.schedule)
+        if not entries:
+            print("no schedules")
+        now = datetime.now()
+        for e in entries:
+            nxt = schedule.Cron(e["cron"]).next_after(now)
+            when = nxt.strftime("%a %d %b %H:%M") if nxt else "never"
+            print(f"{e['id']:>2}  {e['cron']:<18} {e['action']:<5} {e.get('station', ''):<16} next: {when}")
+        return
+    with exclusive():
+        entries = schedule.load(args.schedule)
+        if args.schedule_command == "remove":
+            if not any(e["id"] == args.id for e in entries):
+                raise schedule.ScheduleError(f"no schedule {args.id}")
+            entries = [e for e in entries if e["id"] != args.id]
+            message = f"removed schedule {args.id}"
+        else:
+            entry = {"id": args.id, "cron": args.when.strip(), "action": args.action}
+            if args.station:
+                if args.action != "play":
+                    raise schedule.ScheduleError("a station only goes with play")
+                entry["station"] = player.stations[stations.find(player.stations, args.station)]["name"]
+            replaced = any(e["id"] == args.id for e in entries)
+            entries = [e for e in entries if e["id"] != args.id] + [entry]
+            message = f"{'replaced' if replaced else 'added'} schedule {args.id}"
+        schedule.save(args.schedule, entries)
+    print(message)
+
+
+def cmd_sleep(args, _player):
+    path = schedule.sleep_path(args.schedule)
+    now = datetime.now()
+    if args.duration is None:
+        until = schedule.read_sleep(path)
+        if until is None or until <= now:
+            print("no sleep timer")
+        else:
+            left = math.ceil((until - now).total_seconds() / 60)
+            print(f"sleep timer: stops at {until:%H:%M} (in {left} min)")
+    elif args.duration.strip().lower() == "off":
+        schedule.clear_sleep(path)
+        print("sleep timer off")
+    else:
+        until = now + timedelta(minutes=schedule.parse_duration(args.duration))
+        schedule.set_sleep(path, until)
+        print(f"sleep timer: stops at {until:%H:%M}")
+
+
+def cmd_check(args, player):
+    if not player.stations:
+        print("no stations")
+    failed = 0
+    for s in player.stations:
+        status, detail = health.probe(s["url"])
+        failed += status == "fail"
+        print(f"{status:<4}  {s['name']:<20} {detail}", flush=True)
+    return 1 if failed else 0
+
+
 def cmd_watch(args, player):
     events.watch(player)
 
 
 def cmd_daemon(args, player):
-    daemon.run(player, args.stations, args.remote)
+    daemon.run(player, args.stations, args.remote, args.schedule)
 
 
 def _simple(method):
@@ -144,6 +226,9 @@ COMMANDS = {
     "search": cmd_search,
     "play": cmd_play,
     "status": cmd_status,
+    "schedule": cmd_schedule,
+    "sleep": cmd_sleep,
+    "check": cmd_check,
     "watch": cmd_watch,
     "daemon": cmd_daemon,
     "next": _simple("next"),
@@ -158,9 +243,9 @@ def main(argv=None):
     args = _parser().parse_args(argv)
     try:
         station_list, _ = stations.load(args.stations)
-        COMMANDS[args.command](args, Player(station_list, mpc=args.mpc))
+        code = COMMANDS[args.command](args, Player(station_list, mpc=args.mpc))
     except PermissionError as exc:
-        print(f"error: permission denied on {exc.filename}; run with sudo to change the station list",
+        print(f"error: permission denied on {exc.filename}; run with sudo",
               file=sys.stderr)
         return 1
     except (stations.StationError, MpcError, OSError, tomllib.TOMLDecodeError) as exc:
@@ -168,4 +253,4 @@ def main(argv=None):
         return 1
     except KeyboardInterrupt:
         return 130
-    return 0
+    return code or 0

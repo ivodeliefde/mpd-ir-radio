@@ -1,0 +1,19 @@
+# Example schedules. Copy to ~/.config/mpd-ir-radio/schedule.toml or manage them with
+# `mpd-ir-radio schedule add/remove`. Times are local. "cron" is HH:MM (daily) or the
+# five cron fields "MIN HOUR DAY MONTH WEEKDAY".
+
+[[schedules]]
+id = 1
+cron = "30 6 * * mon-fri"   # alarm on weekdays
+action = "play"
+station = "Example FM"
+
+[[schedules]]
+id = 2
+cron = "17:00"              # every day: resume whatever was last played
+action = "play"
+
+[[schedules]]
+id = 3
+cron = "0 23 * * *"
+action = "stop"
