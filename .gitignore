@@ -4,5 +4,5 @@ __pycache__/
 build/
 dist/
 .venv/
-remote.toml
-stations.toml
+/remote.toml
+/stations.toml

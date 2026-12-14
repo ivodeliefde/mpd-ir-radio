@@ -1,0 +1,13 @@
+[Unit]
+Description=RGB LED follows mpd-ir-radio playback
+After=mpd.service
+Wants=mpd.service
+
+[Service]
+ExecStart=/opt/mpd-ir-radio/bin/python /usr/local/bin/rgb_led.py
+Restart=always
+RestartSec=2
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

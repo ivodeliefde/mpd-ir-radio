@@ -122,6 +122,8 @@ Only one daemon should run at a time, or two processes will fight over the IR de
 
 This package doesn't drive LEDs. Build a front-end on top of `mpd-ir-radio watch`, which gives everything an LED wrapper needs: the station, cast and pause state, and title changes.
 
+`examples/rgb_led.py` is a working example for an RGB LED on a Raspberry Pi (needs `gpiozero`, so create the venv with `--system-site-packages` or install it). Copy it to `/usr/local/bin/rgb_led.py` and install `examples/rgb-led.service` to run it next to the daemon. A station fades on in its `color`, cast playback shows white, pause turns the LED off and a title change gives a short white flash. If the station file can't be read, the LED falls back to white instead of crashing.
+
 ## Tests
 
 ```sh

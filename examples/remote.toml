@@ -1,0 +1,9 @@
+# Example IR remote mapping. Copy to ~/.config/mpd-ir-radio/remote.toml.
+# Find your codes with: sudo evtest <device>   or read MSC_SCAN values from the daemon.
+
+device_name = "gpio_ir_recv"
+# device = "/dev/input/by-path/platform-ir-receiver@12-event"
+
+[buttons]
+"0x6D" = "next"    # next station, or resume when paused
+"0x70" = "pause"   # pause

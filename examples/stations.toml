@@ -1,0 +1,10 @@
+# Example station list. Copy to ~/.config/mpd-ir-radio/stations.toml or manage it with the CLI.
+
+[timing]
+idle_timeout_min = 30   # minutes paused before playback is stopped (daemon)
+idle_level = 0.35       # LED brightness used by the example wrapper (0-1)
+
+[[stations]]
+name = "Example FM"
+url = "https://example.com/stream.mp3"
+color = "#E2007A"
