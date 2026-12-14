@@ -326,6 +326,7 @@ class LockAndCliTests(unittest.TestCase):
             os.chmod(locked_dir, 0o755)
         self.assertEqual(code, 1)
         self.assertIn("run with sudo", err.getvalue())
+        self.assertIn("stations.toml;", err.getvalue())  # the file itself, not a backup
 
 
 class CronTests(unittest.TestCase):

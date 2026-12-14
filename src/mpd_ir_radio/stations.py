@@ -83,6 +83,13 @@ def save(path, stations, timing):
 
 def write_atomic(path, text, keep_backup=True):
     """Write text to path through a temp file and rename, so readers never see half a file."""
+    try:
+        _write_atomic(path, text, keep_backup)
+    except PermissionError as exc:  # name the file the user asked for, not a temp or backup file
+        raise PermissionError(exc.errno, exc.strerror, path) from None
+
+
+def _write_atomic(path, text, keep_backup):
     directory = os.path.dirname(path) or "."
     os.makedirs(directory, exist_ok=True)
     if keep_backup and os.path.exists(path):
