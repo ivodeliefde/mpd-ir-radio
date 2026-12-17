@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Example RGB LED front-end for mpd-ir-radio (gpiozero, common-cathode LED on GPIO 17/27/22).
 
-Runs `mpd-ir-radio watch` and lights the LED from its event stream:
-  station  -> fade on in the station colour, hold 1 s, settle to idle level
-  cast     -> fade on in white, same pattern
-  paused   -> off
-  stopped  -> fade off
-  title    -> brief white flash over the current colour
+Runs `mpd-ir-radio watch` and lights the LED from its event stream. The LED is
+dark between pulses; each pulse shows that playback is still alive:
+  station/cast -> pulse in the station colour (white for cast)
+  playing      -> pulse when playback starts or resumes
+  title        -> pulse again: one heartbeat per track
+  paused/stopped -> off
 """
 import json
 import subprocess
@@ -33,25 +33,21 @@ def scale(color, level):
 
 
 def load_colours():
-    """Station colours and idle level. A bad config falls back to white, not a crash loop."""
+    """Station colours. A bad config falls back to white, not a crash loop."""
     try:
-        station_list, timing = stations.load(STATIONS_FILE)
+        station_list, _ = stations.load(STATIONS_FILE)
     except Exception as exc:  # any config problem: keep the LED working
         print(f"config not usable, using white: {exc}", file=sys.stderr, flush=True)
-        return {}, 0.35
-    colours = {s["url"]: hex_to_rgb(s["color"]) for s in station_list}
-    return colours, timing["idle_level"]
+        return {}
+    return {s["url"]: hex_to_rgb(s["color"]) for s in station_list}
 
 
 class Led:
-    def __init__(self, colours, idle_level, device=None):
+    def __init__(self, colours, device=None):
         self.colours = colours
-        self.idle = idle_level
         self.device = device if device is not None else RGBLED(**PINS)
         self.play = "stopped"
         self.kind_colour = None  # colour of what is loaded: station colour, WHITE for cast
-        self.shown = None  # colour currently lit at idle level, None when off
-        self.level_colour = None  # colour last written to the device, for fades
 
     def _write(self, colour):
         if colour is None:
@@ -59,43 +55,17 @@ class Led:
         else:
             self.device.color = colour
 
-    def _hold(self, colour, level):
-        self.level_colour = colour
-        self._write(scale(colour, level))
-
     def _ramp(self, colour, start, end, seconds, steps=10):
         for i in range(steps + 1):
             self._write(scale(colour, start + (end - start) * i / steps))
             time.sleep(seconds / steps)
 
-    def _fade_in(self, colour):
+    def pulse(self, colour):
+        """Fade in, hold, fade out: one heartbeat for the track that just started."""
         self._ramp(colour, 0, 1, 0.8)
-        self._hold(colour, 1)
         time.sleep(1.0)
-        self._ramp(colour, 1, self.idle, 0.6)
-        self._hold(colour, self.idle)
-
-    def _fade_out(self, colour):
-        self._ramp(colour, self.idle, 0, 0.6)
+        self._ramp(colour, 1, 0, 0.6)
         self._write(None)
-        self.level_colour = None
-
-    def _flash(self):
-        base = self.level_colour
-        self._write(WHITE)
-        time.sleep(0.25)
-        self._hold(base, self.idle)
-
-    def sync(self):
-        wanted = self.kind_colour if self.play == "playing" else None
-        if wanted == self.shown:
-            return
-        if wanted is None:
-            if self.shown is not None:
-                self._fade_out(self.shown)
-        else:
-            self._fade_in(wanted)
-        self.shown = wanted
 
     def on_event(self, event):
         kind = event["event"]
@@ -107,11 +77,9 @@ class Led:
             self.play = kind
             if kind == "stopped":
                 self.kind_colour = None
-        elif kind == "title":
-            if self.shown is not None:
-                self._flash()
-            return
-        self.sync()
+        # station/cast while stopped wait for `playing`; title only pulses while playing
+        if kind in ("station", "cast", "playing", "title") and self.play == "playing" and self.kind_colour:
+            self.pulse(self.kind_colour)
 
     def startup(self):
         self._write(WHITE)
@@ -120,8 +88,7 @@ class Led:
 
 
 def main():
-    colours, idle_level = load_colours()
-    led = Led(colours, idle_level)
+    led = Led(load_colours())
     led.startup()
     while True:
         try:

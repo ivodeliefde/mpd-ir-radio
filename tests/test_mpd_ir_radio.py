@@ -130,7 +130,7 @@ class StationTests(unittest.TestCase):
         self.path = os.path.join(self.dir, "stations.toml")
 
     def test_round_trip_keeps_stations_and_timing(self):
-        timing = {"idle_timeout_min": 45, "idle_level": 0.5}
+        timing = {"idle_timeout_min": 45}
         stations.save(self.path, STATIONS, timing)
         loaded, loaded_timing = stations.load(self.path)
         self.assertEqual(loaded, STATIONS)
@@ -250,8 +250,8 @@ class FixTests(FakeMpcTestCase):
         with open(path, "w") as f:
             f.write("stations = [\n")
         self.player.stations = STATIONS
-        timing = daemon._reload(self.player, path, {"idle_timeout_min": 5, "idle_level": 0.2})
-        self.assertEqual(timing, {"idle_timeout_min": 5, "idle_level": 0.2})
+        timing = daemon._reload(self.player, path, {"idle_timeout_min": 5})
+        self.assertEqual(timing, {"idle_timeout_min": 5})
         self.assertEqual(self.player.stations, STATIONS)
 
     def test_load_rejects_bad_colour_on_read(self):

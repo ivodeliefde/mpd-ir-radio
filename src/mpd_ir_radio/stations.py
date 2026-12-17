@@ -10,7 +10,7 @@ from datetime import datetime
 
 COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 KEEP_BACKUPS = 10
-DEFAULT_TIMING = {"idle_timeout_min": 30, "idle_level": 0.35}
+DEFAULT_TIMING = {"idle_timeout_min": 30}
 
 
 class StationError(Exception):
@@ -53,7 +53,6 @@ def render(stations, timing):
         "",
         "[timing]",
         f"idle_timeout_min = {int(timing['idle_timeout_min'])}",
-        f"idle_level = {float(timing['idle_level'])}",
     ]
     for s in stations:
         lines += ["", "[[stations]]", f"name = {q(s['name'])}",
