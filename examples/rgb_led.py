@@ -8,6 +8,7 @@ dark between pulses; each pulse shows that playback is still alive:
   title        -> pulse again: one heartbeat per track
   paused/stopped -> off
 """
+import colorsys
 import json
 import subprocess
 import sys
@@ -82,8 +83,10 @@ class Led:
             self.pulse(self.kind_colour)
 
     def startup(self):
-        self._write(WHITE)
-        time.sleep(0.15)
+        """Rainbow sweep at boot: one turn of the colour wheel, then dark."""
+        for i in range(37):
+            self._write(colorsys.hsv_to_rgb(i / 36, 1, 1))
+            time.sleep(0.02)
         self._write(None)
 
 
