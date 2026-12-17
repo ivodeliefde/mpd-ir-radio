@@ -6,12 +6,17 @@ dark between pulses; each pulse shows that playback is still alive:
   station/cast -> pulse in the station colour (white for cast)
   playing      -> pulse when playback starts or resumes
   title        -> pulse again: one heartbeat per track
-  paused/stopped -> off
+  paused       -> off; amber blink every minute when the idle stop is near
+  stopped      -> slow goodnight fade to dark
+Pulses run at full brightness by day and dimmed between 23:00 and 07:00.
 """
 import colorsys
+import datetime
 import json
+import queue
 import subprocess
 import sys
+import threading
 import time
 
 from gpiozero import RGBLED
@@ -22,7 +27,11 @@ STATIONS_FILE = "/etc/ir-mpd.toml"
 WATCH_CMD = [sys.executable, "-m", "mpd_ir_radio", "--stations", STATIONS_FILE, "watch"]
 PINS = {"red": 17, "green": 27, "blue": 22}
 WHITE = (1, 1, 1)
+AMBER = (1, 0.55, 0)
 EVENT_VERSION = 1
+NIGHT_START = 23  # pulses dim between 23:00 and 07:00 so the LED doesn't light a dark room
+NIGHT_END = 7
+NIGHT_PEAK = 0.3
 
 
 def hex_to_rgb(value):
@@ -33,22 +42,26 @@ def scale(color, level):
     return tuple(c * level for c in color)
 
 
-def load_colours():
-    """Station colours. A bad config falls back to white, not a crash loop."""
+def load_config():
+    """Station colours and idle timeout (minutes). A bad config falls back to white, not a crash loop."""
     try:
-        station_list, _ = stations.load(STATIONS_FILE)
+        station_list, timing = stations.load(STATIONS_FILE)
+        colours = {s["url"]: hex_to_rgb(s["color"]) for s in station_list}
+        return colours, int(timing["idle_timeout_min"])
     except Exception as exc:  # any config problem: keep the LED working
         print(f"config not usable, using white: {exc}", file=sys.stderr, flush=True)
-        return {}
-    return {s["url"]: hex_to_rgb(s["color"]) for s in station_list}
+        return {}, 30
 
 
 class Led:
-    def __init__(self, colours, device=None):
+    def __init__(self, colours, idle_timeout_min, device=None):
         self.colours = colours
+        self.idle_min = idle_timeout_min
         self.device = device if device is not None else RGBLED(**PINS)
         self.play = "stopped"
         self.kind_colour = None  # colour of what is loaded: station colour, WHITE for cast
+        self.paused_since = None  # monotonic time of the last `paused` event, for the idle warning
+        self.pulsed = False  # a pulse happened since boot or goodnight: gates the goodnight fade
 
     def _write(self, colour):
         if colour is None:
@@ -61,12 +74,40 @@ class Led:
             self._write(scale(colour, start + (end - start) * i / steps))
             time.sleep(seconds / steps)
 
+    def _peak(self):
+        """Full brightness by day, dimmed at night."""
+        hour = datetime.datetime.now().hour
+        return NIGHT_PEAK if (hour >= NIGHT_START or hour < NIGHT_END) else 1.0
+
     def pulse(self, colour):
         """Fade in, hold, fade out: one heartbeat for the track that just started."""
-        self._ramp(colour, 0, 1, 0.8)
+        peak = self._peak()
+        self._ramp(colour, 0, peak, 0.8)
         time.sleep(1.0)
-        self._ramp(colour, 1, 0, 0.6)
+        self._ramp(colour, peak, 0, 0.6)
         self._write(None)
+        self.pulsed = True
+
+    def _warn(self):
+        """Amber blink: paused playback is about to be stopped by the daemon."""
+        peak = self._peak()
+        self._ramp(AMBER, 0, peak, 0.4)
+        time.sleep(0.4)
+        self._ramp(AMBER, peak, 0, 0.4)
+        self._write(None)
+
+    def goodnight(self):
+        """Slow fade-out after a deliberate stop: shutting down on purpose, not crashing."""
+        self._ramp(WHITE, 0.3, 0, 5.0, steps=20)
+        self._write(None)
+
+    def tick(self, now):
+        """Called once a minute when no events arrive; warns while the idle stop approaches."""
+        if self.play != "paused" or self.paused_since is None:
+            return
+        warn_min = max(1, self.idle_min - 5)
+        if now - self.paused_since >= warn_min * 60:
+            self._warn()
 
     def on_event(self, event):
         kind = event["event"]
@@ -76,8 +117,12 @@ class Led:
             self.kind_colour = WHITE
         elif kind in ("playing", "paused", "stopped"):
             self.play = kind
+            self.paused_since = time.monotonic() if kind == "paused" else None
             if kind == "stopped":
                 self.kind_colour = None
+                if self.pulsed:  # not right after boot: the snapshot `stopped` is not a goodbye
+                    self.goodnight()
+                    self.pulsed = False
         # station/cast while stopped wait for `playing`; title only pulses while playing
         if kind in ("station", "cast", "playing", "title") and self.play == "playing" and self.kind_colour:
             self.pulse(self.kind_colour)
@@ -90,22 +135,40 @@ class Led:
         self._write(None)
 
 
+def _pump(proc, lines):
+    for line in proc.stdout:
+        lines.put(line)
+    lines.put(None)  # watch exited
+
+
 def main():
-    led = Led(load_colours())
+    colours, idle_min = load_config()
+    led = Led(colours, idle_min)
     led.startup()
+    lines = queue.Queue()
     while True:
         try:
             proc = subprocess.Popen(WATCH_CMD, stdout=subprocess.PIPE, text=True)
-            for line in proc.stdout:
-                try:
-                    event = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if event.get("v") == EVENT_VERSION:
-                    led.on_event(event)
-            proc.wait()
         except OSError as exc:
             print(f"watch failed: {exc}", file=sys.stderr, flush=True)
+            time.sleep(2)
+            continue
+        threading.Thread(target=_pump, args=(proc, lines), daemon=True).start()
+        while True:
+            try:
+                line = lines.get(timeout=60)
+            except queue.Empty:
+                led.tick(time.monotonic())  # no events: timers still run (idle warning)
+                continue
+            if line is None:
+                proc.wait()
+                break
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if event.get("v") == EVENT_VERSION:
+                led.on_event(event)
         print("watch exited, restarting in 2s", file=sys.stderr, flush=True)
         time.sleep(2)
 
