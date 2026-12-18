@@ -6,7 +6,8 @@ dark between pulses; each pulse shows that playback is still alive:
   station/cast -> pulse in the station colour (white for cast)
   playing      -> rainbow sweep plus pulse when playback starts, pulse on resume
   title        -> pulse again: one heartbeat per track
-  paused       -> off; amber blink every minute when the idle stop is near
+  paused       -> off; soft blip when pausing, amber blink every minute when
+                  the idle stop is near
   stopped      -> slow goodnight fade to dark, but not when the stop is just
                   the pause inside a station switch
 Pulses run at full brightness by day and dimmed between 23:00 and 07:00.
@@ -99,6 +100,14 @@ class Led:
         self._ramp(AMBER, peak, 0, 0.4)
         self._write(None)
 
+    def _echo(self, colour):
+        """Soft half-brightness blip: feedback for pause without a full heartbeat."""
+        peak = self._peak() * 0.5
+        self._ramp(colour, 0, peak, 0.4)
+        time.sleep(0.4)
+        self._ramp(colour, peak, 0, 0.4)
+        self._write(None)
+
     def goodnight(self):
         """Slow fade-out after a deliberate stop: shutting down on purpose, not crashing."""
         self._ramp(WHITE, 0.3, 0, 5.0, steps=20)
@@ -138,6 +147,8 @@ class Led:
             self.stop_transient = False  # consumed: only the `playing` right after the stop cares
             self.play = kind
             self.paused_since = time.monotonic() if kind == "paused" else None
+            if kind == "paused" and self.kind_colour:
+                self._echo(self.kind_colour)
         # station/cast while stopped wait for `playing`; title only pulses while playing
         if kind in ("station", "cast", "playing", "title") and self.play == "playing" and self.kind_colour:
             if fresh:
