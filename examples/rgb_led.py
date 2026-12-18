@@ -4,10 +4,11 @@
 Runs `mpd-ir-radio watch` and lights the LED from its event stream. The LED is
 dark between pulses; each pulse shows that playback is still alive:
   station/cast -> pulse in the station colour (white for cast)
-  playing      -> pulse when playback starts or resumes
+  playing      -> rainbow sweep plus pulse when playback starts, pulse on resume
   title        -> pulse again: one heartbeat per track
   paused       -> off; amber blink every minute when the idle stop is near
-  stopped      -> slow goodnight fade to dark
+  stopped      -> slow goodnight fade to dark, but not when the stop is just
+                  the pause inside a station switch
 Pulses run at full brightness by day and dimmed between 23:00 and 07:00.
 """
 import colorsys
@@ -62,6 +63,8 @@ class Led:
         self.kind_colour = None  # colour of what is loaded: station colour, WHITE for cast
         self.paused_since = None  # monotonic time of the last `paused` event, for the idle warning
         self.pulsed = False  # a pulse happened since boot or goodnight: gates the goodnight fade
+        self.goodnight_pending = False  # stop seen; fires on the next quiet tick unless playback resumes at once
+        self.stop_transient = False  # the last stop was a station switch: no sweep on its `playing`
 
     def _write(self, colour):
         if colour is None:
@@ -102,7 +105,12 @@ class Led:
         self._write(None)
 
     def tick(self, now):
-        """Called once a minute when no events arrive; warns while the idle stop approaches."""
+        """Called when no events arrive; fires the pending goodnight, then the idle warning."""
+        if self.goodnight_pending:
+            self.goodnight_pending = False
+            self.goodnight()
+            self.pulsed = False
+            return
         if self.play != "paused" or self.paused_since is None:
             return
         warn_min = max(1, self.idle_min - 5)
@@ -111,24 +119,33 @@ class Led:
 
     def on_event(self, event):
         kind = event["event"]
+        fresh = False
         if kind == "station":
             self.kind_colour = self.colours.get(event["url"], WHITE)
         elif kind == "cast":
             self.kind_colour = WHITE
-        elif kind in ("playing", "paused", "stopped"):
+        elif kind == "stopped":
+            self.play = kind
+            self.paused_since = None
+            self.kind_colour = None
+            if self.pulsed:  # not right after boot: the snapshot `stopped` is not a goodbye
+                self.goodnight_pending = True
+        elif kind in ("playing", "paused"):
+            if self.goodnight_pending:  # playback follows at once: a station switch, not a goodbye
+                self.goodnight_pending = False
+                self.stop_transient = True
+            fresh = kind == "playing" and self.play == "stopped" and not self.stop_transient
+            self.stop_transient = False  # consumed: only the `playing` right after the stop cares
             self.play = kind
             self.paused_since = time.monotonic() if kind == "paused" else None
-            if kind == "stopped":
-                self.kind_colour = None
-                if self.pulsed:  # not right after boot: the snapshot `stopped` is not a goodbye
-                    self.goodnight()
-                    self.pulsed = False
         # station/cast while stopped wait for `playing`; title only pulses while playing
         if kind in ("station", "cast", "playing", "title") and self.play == "playing" and self.kind_colour:
+            if fresh:
+                self.sweep()
             self.pulse(self.kind_colour)
 
-    def startup(self):
-        """Rainbow sweep at boot: one turn of the colour wheel, then dark."""
+    def sweep(self):
+        """Rainbow sweep when playback starts: one turn of the colour wheel."""
         for i in range(37):
             self._write(colorsys.hsv_to_rgb(i / 36, 1, 1))
             time.sleep(0.02)
@@ -144,7 +161,6 @@ def _pump(proc, lines):
 def main():
     colours, idle_min = load_config()
     led = Led(colours, idle_min)
-    led.startup()
     lines = queue.Queue()
     while True:
         try:
@@ -156,9 +172,11 @@ def main():
         threading.Thread(target=_pump, args=(proc, lines), daemon=True).start()
         while True:
             try:
-                line = lines.get(timeout=60)
+                # a pending goodnight only waits 2s for a follow-up event: a station switch
+                # stops and plays again at once, a real stop stays quiet
+                line = lines.get(timeout=2 if led.goodnight_pending else 60)
             except queue.Empty:
-                led.tick(time.monotonic())  # no events: timers still run (idle warning)
+                led.tick(time.monotonic())  # no events: timers still run (goodnight, idle warning)
                 continue
             if line is None:
                 proc.wait()
